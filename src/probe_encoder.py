@@ -1,0 +1,242 @@
+"""Train linear mask probes to measure defect information at each encoder stage."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.data import DataLoader, Subset
+
+from model import RealIADSingleViewModel
+from realiad_dataset import RealIADSingleViewDataset, make_dataloader
+from train import choose_device, dice_loss
+
+
+SIZE_BINS = [
+    (0.0, 0.001, "<0.1%"),
+    (0.001, 0.002, "0.1-0.2%"),
+    (0.002, 0.005, "0.2-0.5%"),
+    (0.005, 1.0, ">=0.5%"),
+]
+
+STAGE_CHANNELS = {
+    "stem": 64,
+    "layer1": 256,
+    "layer2": 512,
+    "layer3": 1024,
+    "layer4": 2048,
+}
+
+STAGE_RESOLUTIONS = {
+    "stem": "128x128",
+    "layer1": "64x64",
+    "layer2": "32x32",
+    "layer3": "16x16",
+    "layer4": "8x8",
+}
+
+
+class LinearMaskProbe(nn.Module):
+    """Use one learned channel combination, then resize it to mask resolution."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.predict = nn.Conv2d(channels, 1, kernel_size=1)
+
+    def forward(self, features: torch.Tensor, output_size: tuple[int, int]) -> torch.Tensor:
+        logits = self.predict(features)
+        return F.interpolate(logits, size=output_size, mode="bilinear", align_corners=False)
+
+
+def extract_features(model: RealIADSingleViewModel, images: torch.Tensor) -> dict[str, torch.Tensor]:
+    stem = model.stem(images)
+    layer1 = model.layer1(model.maxpool(stem))
+    layer2 = model.layer2(layer1)
+    layer3 = model.layer3(layer2)
+    layer4 = model.layer4(layer3)
+    return {
+        "stem": stem,
+        "layer1": layer1,
+        "layer2": layer2,
+        "layer3": layer3,
+        "layer4": layer4,
+    }
+
+
+def make_positive_train_loader(category: str, batch_size: int) -> DataLoader:
+    dataset = RealIADSingleViewDataset(
+        "data/splits/train.csv", train=True, category=category
+    )
+    positive_indices = [
+        index for index, row in enumerate(dataset.rows) if bool(row["mask_path"])
+    ]
+    return DataLoader(
+        Subset(dataset, positive_indices),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+    )
+
+
+def train_probes(
+    model: RealIADSingleViewModel,
+    probes: nn.ModuleDict,
+    loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    learning_rate: float,
+    max_batches: int | None,
+) -> None:
+    optimizer = torch.optim.AdamW(probes.parameters(), lr=learning_rate, weight_decay=1e-4)
+    model.eval()
+
+    for epoch in range(1, epochs + 1):
+        probes.train()
+        totals = {name: 0.0 for name in probes}
+        batches = 0
+        for batch_index, batch in enumerate(loader):
+            if max_batches is not None and batch_index >= max_batches:
+                break
+            images = batch["image"].to(device)
+            masks = batch["mask"].to(device)
+            with torch.no_grad():
+                features = extract_features(model, images)
+
+            optimizer.zero_grad(set_to_none=True)
+            losses = []
+            for name, probe in probes.items():
+                logits = probe(features[name], masks.shape[-2:])
+                loss = F.binary_cross_entropy_with_logits(logits, masks) + dice_loss(
+                    logits, masks
+                )
+                totals[name] += loss.item()
+                losses.append(loss)
+            torch.stack(losses).mean().backward()
+            optimizer.step()
+            batches += 1
+
+        summary = " ".join(
+            f"{name}={totals[name] / batches:.4f}" for name in probes
+        )
+        print(f"epoch={epoch:02d} {summary}")
+
+
+def evaluate_probes(
+    model: RealIADSingleViewModel,
+    probes: nn.ModuleDict,
+    loader: DataLoader,
+    device: torch.device,
+) -> None:
+    thresholds = [round(value, 2) for value in np.arange(0.05, 0.96, 0.05)]
+    global_counts = {
+        name: {threshold: [0.0, 0.0, 0.0] for threshold in thresholds}
+        for name in probes
+    }
+    positive_examples: dict[str, list[tuple[float, torch.Tensor, torch.Tensor]]] = {
+        name: [] for name in probes
+    }
+    model.eval()
+    probes.eval()
+
+    with torch.inference_mode():
+        for batch in loader:
+            images = batch["image"].to(device)
+            masks = batch["mask"].to(device).bool()
+            features = extract_features(model, images)
+            for name, probe in probes.items():
+                probabilities = torch.sigmoid(probe(features[name], masks.shape[-2:]))
+                positive = masks.flatten(1).any(dim=1)
+                for threshold in thresholds:
+                    predictions = probabilities[positive] >= threshold
+                    positive_masks = masks[positive]
+                    global_counts[name][threshold][0] += (predictions & positive_masks).sum().item()
+                    global_counts[name][threshold][1] += (predictions & ~positive_masks).sum().item()
+                    global_counts[name][threshold][2] += (~predictions & positive_masks).sum().item()
+                for probability, mask in zip(probabilities.cpu(), masks.cpu()):
+                    pixels = mask.sum().item()
+                    if pixels:
+                        positive_examples[name].append(
+                            (pixels / mask.numel(), probability, mask)
+                        )
+
+    for name in probes:
+        dice_by_threshold = {}
+        for threshold, (tp, fp, fn) in global_counts[name].items():
+            dice_by_threshold[threshold] = (2 * tp + 1) / (2 * tp + fp + fn + 1)
+        best_threshold = max(dice_by_threshold, key=dice_by_threshold.get)
+        print(
+            f"\n{name} resolution={STAGE_RESOLUTIONS[name]} "
+            f"threshold={best_threshold:.2f} positive_global_dice={dice_by_threshold[best_threshold]:.4f}"
+        )
+
+        sizes = []
+        dices = []
+        for size, probability, mask in positive_examples[name]:
+            prediction = probability >= best_threshold
+            tp = (prediction & mask).sum().item()
+            fp = (prediction & ~mask).sum().item()
+            fn = (~prediction & mask).sum().item()
+            sizes.append(size)
+            dices.append(2 * tp / max(2 * tp + fp + fn, 1))
+        sizes_array = np.asarray(sizes)
+        dice_array = np.asarray(dices)
+        for low, high, label in SIZE_BINS:
+            selected = (sizes_array >= low) & (sizes_array < high)
+            values = dice_array[selected]
+            print(
+                f"  size={label} count={len(values)} mean_dice={values.mean():.4f} "
+                f"zero_overlap={(values == 0).mean():.4f}"
+            )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--category", required=True)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--output", default="checkpoints/encoder_probes.pt")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    device = choose_device()
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    model = RealIADSingleViewModel(pretrained=False)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.to(device)
+    for parameter in model.parameters():
+        parameter.requires_grad = False
+
+    probes = nn.ModuleDict(
+        {name: LinearMaskProbe(channels) for name, channels in STAGE_CHANNELS.items()}
+    ).to(device)
+    print(f"device={device}")
+    train_loader = make_positive_train_loader(args.category, args.batch_size)
+    val_loader = make_dataloader("val", args.batch_size, category=args.category)
+    train_probes(
+        model,
+        probes,
+        train_loader,
+        device,
+        args.epochs,
+        args.learning_rate,
+        args.max_batches,
+    )
+    evaluate_probes(model, probes, val_loader, device)
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"probe_state_dict": probes.state_dict(), "args": vars(args)}, output)
+    print(f"saved={output}")
+
+
+if __name__ == "__main__":
+    main()
