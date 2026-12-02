@@ -163,11 +163,13 @@ def evaluate_probes(
                             (pixels / mask.numel(), probability, mask)
                         )
 
+    stage_summary: dict[str, float] = {}
     for name in probes:
         dice_by_threshold = {}
         for threshold, (tp, fp, fn) in global_counts[name].items():
             dice_by_threshold[threshold] = (2 * tp + 1) / (2 * tp + fp + fn + 1)
         best_threshold = max(dice_by_threshold, key=dice_by_threshold.get)
+        stage_summary[name] = dice_by_threshold[best_threshold]
         print(
             f"\n{name} resolution={STAGE_RESOLUTIONS[name]} "
             f"threshold={best_threshold:.2f} positive_global_dice={dice_by_threshold[best_threshold]:.4f}"
@@ -191,6 +193,12 @@ def evaluate_probes(
                 f"  size={label} count={len(values)} mean_dice={values.mean():.4f} "
                 f"zero_overlap={(values == 0).mean():.4f}"
             )
+
+    ranked_stages = sorted(stage_summary.items(), key=lambda item: item[1], reverse=True)
+    print("\nstage_ranking_by_global_dice:")
+    for rank, (name, dice) in enumerate(ranked_stages, start=1):
+        marker = " <- best" if rank == 1 else ""
+        print(f"  {rank}. {name} dice={dice:.4f}{marker}")
 
 
 def parse_args() -> argparse.Namespace:
