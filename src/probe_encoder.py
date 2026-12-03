@@ -52,6 +52,19 @@ class LinearMaskProbe(nn.Module):
         return F.interpolate(logits, size=output_size, mode="bilinear", align_corners=False)
 
 
+class LinearClassProbe(nn.Module):
+    """Pool one stage's feature map and predict a single defect logit."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.predict = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(channels, 1)
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.predict(features).squeeze(1)
+
+
 def extract_features(model: RealIADSingleViewModel, images: torch.Tensor) -> dict[str, torch.Tensor]:
     stem = model.stem(images)
     layer1 = model.layer1(model.maxpool(stem))
@@ -113,6 +126,52 @@ def train_probes(
                 loss = F.binary_cross_entropy_with_logits(logits, masks) + dice_loss(
                     logits, masks
                 )
+                totals[name] += loss.item()
+                losses.append(loss)
+            torch.stack(losses).mean().backward()
+            optimizer.step()
+            batches += 1
+
+        summary = " ".join(
+            f"{name}={totals[name] / batches:.4f}" for name in probes
+        )
+        print(f"epoch={epoch:02d} {summary}")
+
+
+def train_classification_probes(
+    model: RealIADSingleViewModel,
+    probes: nn.ModuleDict,
+    loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    learning_rate: float,
+    max_batches: int | None,
+) -> None:
+    """Train per-stage classification probes independently of the mask probes.
+
+    Uses the full (unfiltered) train split, since classification needs both
+    defective and clean examples, unlike the positive-only mask probe loader.
+    """
+    optimizer = torch.optim.AdamW(probes.parameters(), lr=learning_rate, weight_decay=1e-4)
+    model.eval()
+
+    for epoch in range(1, epochs + 1):
+        probes.train()
+        totals = {name: 0.0 for name in probes}
+        batches = 0
+        for batch_index, batch in enumerate(loader):
+            if max_batches is not None and batch_index >= max_batches:
+                break
+            images = batch["image"].to(device)
+            labels = batch["label"].to(device)
+            with torch.no_grad():
+                features = extract_features(model, images)
+
+            optimizer.zero_grad(set_to_none=True)
+            losses = []
+            for name, probe in probes.items():
+                logits = probe(features[name])
+                loss = F.binary_cross_entropy_with_logits(logits, labels)
                 totals[name] += loss.item()
                 losses.append(loss)
             torch.stack(losses).mean().backward()
@@ -201,20 +260,110 @@ def evaluate_probes(
         print(f"  {rank}. {name} dice={dice:.4f}{marker}")
 
 
+def evaluate_classification_probes(
+    model: RealIADSingleViewModel,
+    probes: nn.ModuleDict,
+    loader: DataLoader,
+    device: torch.device,
+) -> None:
+    counts = {name: [0, 0, 0, 0] for name in probes}  # tp, fp, fn, tn
+    model.eval()
+    probes.eval()
+
+    with torch.inference_mode():
+        for batch in loader:
+            images = batch["image"].to(device)
+            labels = batch["label"].to(device).bool()
+            features = extract_features(model, images)
+            for name, probe in probes.items():
+                predicted = probe(features[name]) >= 0
+                counts[name][0] += (predicted & labels).sum().item()
+                counts[name][1] += (predicted & ~labels).sum().item()
+                counts[name][2] += (~predicted & labels).sum().item()
+                counts[name][3] += (~predicted & ~labels).sum().item()
+
+    print("\n=== classification probe results ===")
+    stage_summary: dict[str, float] = {}
+    for name in probes:
+        tp, fp, fn, tn = counts[name]
+        accuracy = (tp + tn) / max(tp + fp + fn + tn, 1)
+        f1 = 2 * tp / max(2 * tp + fp + fn, 1)
+        stage_summary[name] = accuracy
+        print(
+            f"{name} resolution={STAGE_RESOLUTIONS[name]} "
+            f"accuracy={accuracy:.4f} f1={f1:.4f}"
+        )
+
+    ranked_stages = sorted(stage_summary.items(), key=lambda item: item[1], reverse=True)
+    print("\nstage_ranking_by_classification_accuracy:")
+    for rank, (name, accuracy) in enumerate(ranked_stages, start=1):
+        marker = " <- best" if rank == 1 else ""
+        print(f"  {rank}. {name} accuracy={accuracy:.4f}{marker}")
+
+
+def evaluate_existing_classifier_head(
+    model: RealIADSingleViewModel,
+    loader: DataLoader,
+    device: torch.device,
+) -> None:
+    """Score the model's own already-trained layer4 classifier: no new training.
+
+    This is the free baseline a trained layer4 probe is implicitly competing
+    against, since both read the same frozen layer4 feature map.
+    """
+    model.eval()
+    tp = fp = fn = tn = 0
+
+    with torch.inference_mode():
+        for batch in loader:
+            images = batch["image"].to(device)
+            labels = batch["label"].to(device).bool()
+            features = extract_features(model, images)
+            logits = model.classifier(features["layer4"]).squeeze(1)
+            predicted = logits >= 0
+            tp += (predicted & labels).sum().item()
+            fp += (predicted & ~labels).sum().item()
+            fn += (~predicted & labels).sum().item()
+            tn += (~predicted & ~labels).sum().item()
+
+    accuracy = (tp + tn) / max(tp + fp + fn + tn, 1)
+    f1 = 2 * tp / max(2 * tp + fp + fn, 1)
+    print(
+        f"\nexisting_classifier_head (no training, real model's own layer4 weights): "
+        f"accuracy={accuracy:.4f} f1={f1:.4f}"
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--category", required=True)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=15,
+        help="Mask probes need this many epochs for stable, seed-independent results.",
+    )
+    parser.add_argument(
+        "--classification-epochs",
+        type=int,
+        default=15,
+        help=(
+            "Classification probes are logistic regression on fixed features and "
+            "need more epochs than a short run to actually converge."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--output", default="checkpoints/encoder_probes.pt")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    torch.manual_seed(args.seed)
     device = choose_device()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     model = RealIADSingleViewModel(pretrained=False)
@@ -226,9 +375,15 @@ def main() -> None:
     probes = nn.ModuleDict(
         {name: LinearMaskProbe(channels) for name, channels in STAGE_CHANNELS.items()}
     ).to(device)
+    class_probes = nn.ModuleDict(
+        {name: LinearClassProbe(channels) for name, channels in STAGE_CHANNELS.items()}
+    ).to(device)
     print(f"device={device}")
     train_loader = make_positive_train_loader(args.category, args.batch_size)
+    full_train_loader = make_dataloader("train", args.batch_size, category=args.category)
     val_loader = make_dataloader("val", args.batch_size, category=args.category)
+
+    print("\n--- training mask probes (positive-mask samples only) ---")
     train_probes(
         model,
         probes,
@@ -240,9 +395,29 @@ def main() -> None:
     )
     evaluate_probes(model, probes, val_loader, device)
 
+    print("\n--- training classification probes (full train split) ---")
+    train_classification_probes(
+        model,
+        class_probes,
+        full_train_loader,
+        device,
+        args.classification_epochs,
+        args.learning_rate,
+        args.max_batches,
+    )
+    evaluate_classification_probes(model, class_probes, val_loader, device)
+    evaluate_existing_classifier_head(model, val_loader, device)
+
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"probe_state_dict": probes.state_dict(), "args": vars(args)}, output)
+    torch.save(
+        {
+            "probe_state_dict": probes.state_dict(),
+            "class_probe_state_dict": class_probes.state_dict(),
+            "args": vars(args),
+        },
+        output,
+    )
     print(f"saved={output}")
 
 
