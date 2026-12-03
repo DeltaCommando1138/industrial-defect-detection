@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
@@ -290,6 +291,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--encoder-learning-rate-multiplier", type=float, default=0.1
     )
+    parser.add_argument(
+        "--metrics-json",
+        default=None,
+        help="If set, write per-epoch train/val metrics to this path as JSON.",
+    )
     return parser.parse_args()
 
 
@@ -348,6 +354,7 @@ def main() -> None:
         weight_decay=args.weight_decay,
     )
 
+    epoch_records: list[dict] = []
     for epoch in range(1, args.epochs + 1):
         should_fine_tune = epoch > args.frozen_epochs
         if should_fine_tune != fine_tune:
@@ -394,6 +401,8 @@ def main() -> None:
         )
         print_metrics(epoch, "train", train_metrics)
         print_metrics(epoch, "val", validation_metrics)
+        epoch_records.append({"epoch": epoch, "split": "train", **train_metrics})
+        epoch_records.append({"epoch": epoch, "split": "val", **validation_metrics})
 
         validation_score = validation_metrics[args.select_by]
         improved = (
@@ -414,6 +423,12 @@ def main() -> None:
                 checkpoint_path,
             )
             print(f"saved {checkpoint_path}")
+
+    if args.metrics_json is not None:
+        metrics_path = Path(args.metrics_json)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(json.dumps({"epochs": epoch_records}, indent=2))
+        print(f"saved metrics to {metrics_path}")
 
 
 if __name__ == "__main__":

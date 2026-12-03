@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 
 import torch
 
@@ -102,6 +104,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--data-root", default=None)
     parser.add_argument("--image-size", type=int, default=None)
+    parser.add_argument(
+        "--results-json",
+        default=None,
+        help="If set, write this run's computed metrics to this path as JSON.",
+    )
+    parser.add_argument(
+        "--method-name",
+        default=None,
+        help="Label to store alongside the results (for later table-building).",
+    )
     return parser.parse_args()
 
 
@@ -145,6 +157,25 @@ def main() -> None:
     print(f"test_mask_threshold={best_threshold:.3f}")
     print(f"test_dice={test_dice[best_threshold]:.4f}")
     print_classification("test_image", test_classification)
+
+    if args.results_json is not None:
+        results = {
+            "method_name": args.method_name or Path(args.checkpoint).stem,
+            "checkpoint": str(args.checkpoint),
+            "test_dice": test_dice[best_threshold],
+            "test_accuracy": test_classification["accuracy"],
+            "test_f1": test_classification["f1"],
+            "test_precision": test_classification["precision"],
+            "test_recall": test_classification["recall"],
+            "test_tp": test_classification["tp"],
+            "test_fp": test_classification["fp"],
+            "test_fn": test_classification["fn"],
+            "test_tn": test_classification["tn"],
+        }
+        results_path = Path(args.results_json)
+        results_path.parent.mkdir(parents=True, exist_ok=True)
+        results_path.write_text(json.dumps(results, indent=2))
+        print(f"\nsaved results to {results_path}")
 
 
 if __name__ == "__main__":

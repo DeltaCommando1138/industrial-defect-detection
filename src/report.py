@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from pathlib import Path
 
@@ -39,6 +40,22 @@ def parse_training_log(log_path: Path) -> dict[str, dict[str, list[float]]]:
         curves[split]["loss"].append(float(loss))
         curves[split]["accuracy"].append(float(accuracy))
         curves[split]["dice"].append(float(dice))
+    return curves
+
+
+def parse_training_metrics_json(metrics_path: Path) -> dict[str, dict[str, list[float]]]:
+    """Load per-epoch train/val metrics from train.py's --metrics-json output."""
+    data = json.loads(metrics_path.read_text())
+    curves: dict[str, dict[str, list[float]]] = {
+        "train": {"epoch": [], "loss": [], "accuracy": [], "dice": []},
+        "val": {"epoch": [], "loss": [], "accuracy": [], "dice": []},
+    }
+    for record in data["epochs"]:
+        split = record["split"]
+        curves[split]["epoch"].append(record["epoch"])
+        curves[split]["loss"].append(record["loss"])
+        curves[split]["accuracy"].append(record["accuracy"])
+        curves[split]["dice"].append(record["dice"])
     return curves
 
 
@@ -157,23 +174,46 @@ def plot_roc_pr(
 
 def plot_confusion_matrix(metrics: dict, output_path: Path, name: str) -> None:
     matrix = np.array([[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]])
-    fig, ax = plt.subplots(figsize=(5.5, 5.5))
-    im = ax.imshow(matrix, cmap="Blues")
-    ax.set_xticks([0, 1])
-    ax.set_yticks([0, 1])
-    ax.set_xticklabels(["pred: OK", "pred: NG"])
-    ax.set_yticklabels(["true: OK", "true: NG"])
+    fig, (ax_matrix, ax_table) = plt.subplots(
+        1, 2, figsize=(9.5, 4.3), gridspec_kw={"width_ratios": [1, 0.85]}
+    )
+
+    im = ax_matrix.imshow(matrix, cmap="Blues")
+    ax_matrix.set_xticks([0, 1])
+    ax_matrix.set_yticks([0, 1])
+    ax_matrix.set_xticklabels(["pred: OK", "pred: NG"])
+    ax_matrix.set_yticklabels(["true: OK", "true: NG"])
     for i in range(2):
         for j in range(2):
-            ax.text(j, i, f"{matrix[i, j]:,}", ha="center", va="center", fontsize=14)
-    ax.set_title(
-        f"acc={metrics['accuracy']:.4f}  f1={metrics['f1']:.4f}\n"
-        f"precision={metrics['precision']:.4f}  recall={metrics['recall']:.4f}",
-        fontsize=10,
+            ax_matrix.text(j, i, f"{matrix[i, j]:,}", ha="center", va="center", fontsize=14)
+    ax_matrix.set_title("Confusion matrix")
+    fig.colorbar(im, ax=ax_matrix, fraction=0.046, pad=0.04)
+
+    ax_table.axis("off")
+    rows = [
+        ("Accuracy", f"{metrics['accuracy']:.4f}"),
+        ("Precision", f"{metrics['precision']:.4f}"),
+        ("Recall", f"{metrics['recall']:.4f}"),
+        ("F1", f"{metrics['f1']:.4f}"),
+    ]
+    table = ax_table.table(
+        cellText=rows,
+        colLabels=["Metric", "Value"],
+        cellLoc="center",
+        loc="center",
     )
-    fig.suptitle(f"{name}: test confusion matrix")
-    fig.colorbar(im, fraction=0.046, pad=0.04)
-    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    table.auto_set_font_size(False)
+    table.set_fontsize(12)
+    table.scale(1, 2.2)
+    for (row, col), cell in table.get_celld().items():
+        if row == 0:
+            cell.set_text_props(weight="bold")
+            cell.set_facecolor("#4c72b0")
+            cell.set_text_props(color="white", weight="bold")
+    ax_table.set_title("Test set metrics")
+
+    fig.suptitle(f"{name}: test set performance", fontsize=13)
+    fig.tight_layout()
     fig.savefig(output_path, dpi=150)
     plt.close(fig)
 
@@ -198,8 +238,22 @@ def plot_dice_vs_threshold(dice_by_threshold: dict[float, float], output_path: P
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--log", required=True)
-    parser.add_argument("--name", required=True)
+    parser.add_argument(
+        "--metrics-json",
+        default=None,
+        help="Preferred: train.py's --metrics-json output (structured, no log-parsing).",
+    )
+    parser.add_argument(
+        "--log",
+        default=None,
+        help="Fallback: train.py's stdout log, parsed with a regex. Used only if --metrics-json is not given.",
+    )
+    parser.add_argument("--name", required=True, help="Filename slug, e.g. full_model")
+    parser.add_argument(
+        "--display-name",
+        default=None,
+        help="Human-readable label for plot titles (defaults to --name).",
+    )
     parser.add_argument("--category", nargs="+", default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--output-dir", required=True)
@@ -208,6 +262,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    display_name = args.display_name or args.name
     output_dir = Path(args.output_dir)
     training_dir = output_dir / "training"
     image_level_dir = output_dir / "image_level"
@@ -215,8 +270,13 @@ def main() -> None:
     for directory in (training_dir, image_level_dir, product_level_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    curves = parse_training_log(Path(args.log))
-    plot_training_curves(curves, training_dir / f"{args.name}_training_curves.png", args.name)
+    if args.metrics_json is not None:
+        curves = parse_training_metrics_json(Path(args.metrics_json))
+    elif args.log is not None:
+        curves = parse_training_log(Path(args.log))
+    else:
+        raise ValueError("Pass either --metrics-json (preferred) or --log (fallback).")
+    plot_training_curves(curves, training_dir / f"{args.name}_training_curves.png", display_name)
     print(f"saved {training_dir / f'{args.name}_training_curves.png'}")
 
     device = choose_device()
@@ -233,21 +293,21 @@ def main() -> None:
     mask_thresholds = [round(value / 100, 2) for value in range(5, 96, 5)]
     validation_dice, _ = evaluate_thresholds(model, validation_loader, device, mask_thresholds)
     plot_dice_vs_threshold(
-        validation_dice, image_level_dir / f"{args.name}_dice_vs_threshold.png", args.name
+        validation_dice, image_level_dir / f"{args.name}_dice_vs_threshold.png", display_name
     )
     print(f"saved {image_level_dir / f'{args.name}_dice_vs_threshold.png'}")
 
     best_mask_threshold = max(validation_dice, key=validation_dice.get)
     _, test_classification = evaluate_thresholds(model, test_loader, device, [best_mask_threshold])
     plot_confusion_matrix(
-        test_classification, image_level_dir / f"{args.name}_confusion_matrix.png", args.name
+        test_classification, image_level_dir / f"{args.name}_confusion_matrix.png", display_name
     )
     print(f"saved {image_level_dir / f'{args.name}_confusion_matrix.png'}")
 
     image_probabilities, image_labels = collect_classification_scores(model, test_loader, device)
     sweep_thresholds = np.linspace(0.0, 1.0, 101)
     image_curve_data = roc_and_pr_curves(image_probabilities, image_labels, sweep_thresholds)
-    plot_roc_pr(image_curve_data, image_level_dir / f"{args.name}_roc_pr.png", args.name)
+    plot_roc_pr(image_curve_data, image_level_dir / f"{args.name}_roc_pr.png", display_name)
     print(f"saved {image_level_dir / f'{args.name}_roc_pr.png'}")
 
     # --- product level (max of each product's camera views) ---
@@ -257,7 +317,7 @@ def main() -> None:
     best_product_threshold, _ = choose_validation_threshold(validation_products)
     test_product_metrics = product_metrics(test_products, best_product_threshold)
     plot_confusion_matrix(
-        test_product_metrics, product_level_dir / f"{args.name}_confusion_matrix.png", args.name
+        test_product_metrics, product_level_dir / f"{args.name}_confusion_matrix.png", display_name
     )
     print(f"saved {product_level_dir / f'{args.name}_confusion_matrix.png'}")
 

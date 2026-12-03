@@ -1,0 +1,9 @@
+{
+  "method_name": "photometric_only",
+  "checkpoint": "/private/tmp/claude-501/-Users-rishikumar-realiad-clean-industrial-defect-detection-stable/09170763-a2c9-4815-b3a5-9e3221f4f0cd/scratchpad/aug_runs/photometric_only.pt",
+  "test_dice": 0.6283790454751891,
+  "test_accuracy": 0.96,
+  "test_f1": 0.9580093312597201,
+  "test_precision": 0.9685534591194969,
+  "test_recall": 0.9476923076923077
+}

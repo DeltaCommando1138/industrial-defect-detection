@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -40,12 +41,24 @@ STAGE_RESOLUTIONS = {
 }
 
 
-class LinearMaskProbe(nn.Module):
-    """Use one learned channel combination, then resize it to mask resolution."""
+class MaskProbe(nn.Module):
+    """Per-pixel MLP (default 2 hidden layers) resized to mask resolution.
 
-    def __init__(self, channels: int) -> None:
+    A plain linear (0 hidden layer) probe was tested first; a small MLP
+    recovers meaningfully more Dice at effectively no extra inference cost,
+    since the truncated backbone dominates runtime either way.
+    """
+
+    def __init__(self, channels: int, hidden: int = 64, num_hidden_layers: int = 2) -> None:
         super().__init__()
-        self.predict = nn.Conv2d(channels, 1, kernel_size=1)
+        if num_hidden_layers == 0:
+            layers = [nn.Conv2d(channels, 1, kernel_size=1)]
+        else:
+            layers = [nn.Conv2d(channels, hidden, kernel_size=1), nn.ReLU(inplace=True)]
+            for _ in range(num_hidden_layers - 1):
+                layers += [nn.Conv2d(hidden, hidden, kernel_size=1), nn.ReLU(inplace=True)]
+            layers.append(nn.Conv2d(hidden, 1, kernel_size=1))
+        self.predict = nn.Sequential(*layers)
 
     def forward(self, features: torch.Tensor, output_size: tuple[int, int]) -> torch.Tensor:
         logits = self.predict(features)
@@ -189,7 +202,7 @@ def evaluate_probes(
     probes: nn.ModuleDict,
     loader: DataLoader,
     device: torch.device,
-) -> None:
+) -> dict[str, float]:
     thresholds = [round(value, 2) for value in np.arange(0.05, 0.96, 0.05)]
     global_counts = {
         name: {threshold: [0.0, 0.0, 0.0] for threshold in thresholds}
@@ -259,13 +272,15 @@ def evaluate_probes(
         marker = " <- best" if rank == 1 else ""
         print(f"  {rank}. {name} dice={dice:.4f}{marker}")
 
+    return stage_summary
+
 
 def evaluate_classification_probes(
     model: RealIADSingleViewModel,
     probes: nn.ModuleDict,
     loader: DataLoader,
     device: torch.device,
-) -> None:
+) -> dict[str, dict[str, float]]:
     counts = {name: [0, 0, 0, 0] for name in probes}  # tp, fp, fn, tn
     model.eval()
     probes.eval()
@@ -284,11 +299,13 @@ def evaluate_classification_probes(
 
     print("\n=== classification probe results ===")
     stage_summary: dict[str, float] = {}
+    stage_f1: dict[str, float] = {}
     for name in probes:
         tp, fp, fn, tn = counts[name]
         accuracy = (tp + tn) / max(tp + fp + fn + tn, 1)
         f1 = 2 * tp / max(2 * tp + fp + fn, 1)
         stage_summary[name] = accuracy
+        stage_f1[name] = f1
         print(
             f"{name} resolution={STAGE_RESOLUTIONS[name]} "
             f"accuracy={accuracy:.4f} f1={f1:.4f}"
@@ -300,12 +317,14 @@ def evaluate_classification_probes(
         marker = " <- best" if rank == 1 else ""
         print(f"  {rank}. {name} accuracy={accuracy:.4f}{marker}")
 
+    return {"accuracy": stage_summary, "f1": stage_f1}
+
 
 def evaluate_existing_classifier_head(
     model: RealIADSingleViewModel,
     loader: DataLoader,
     device: torch.device,
-) -> None:
+) -> dict[str, float]:
     """Score the model's own already-trained layer4 classifier: no new training.
 
     This is the free baseline a trained layer4 probe is implicitly competing
@@ -332,6 +351,7 @@ def evaluate_existing_classifier_head(
         f"\nexisting_classifier_head (no training, real model's own layer4 weights): "
         f"accuracy={accuracy:.4f} f1={f1:.4f}"
     )
+    return {"accuracy": accuracy, "f1": f1}
 
 
 def parse_args() -> argparse.Namespace:
@@ -358,6 +378,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--output", default="checkpoints/encoder_probes.pt")
+    parser.add_argument(
+        "--metrics-json",
+        default=None,
+        help="If set, write per-stage mask/classification results to this path as JSON.",
+    )
     return parser.parse_args()
 
 
@@ -373,7 +398,7 @@ def main() -> None:
         parameter.requires_grad = False
 
     probes = nn.ModuleDict(
-        {name: LinearMaskProbe(channels) for name, channels in STAGE_CHANNELS.items()}
+        {name: MaskProbe(channels) for name, channels in STAGE_CHANNELS.items()}
     ).to(device)
     class_probes = nn.ModuleDict(
         {name: LinearClassProbe(channels) for name, channels in STAGE_CHANNELS.items()}
@@ -393,7 +418,7 @@ def main() -> None:
         args.learning_rate,
         args.max_batches,
     )
-    evaluate_probes(model, probes, val_loader, device)
+    mask_dice = evaluate_probes(model, probes, val_loader, device)
 
     print("\n--- training classification probes (full train split) ---")
     train_classification_probes(
@@ -405,8 +430,8 @@ def main() -> None:
         args.learning_rate,
         args.max_batches,
     )
-    evaluate_classification_probes(model, class_probes, val_loader, device)
-    evaluate_existing_classifier_head(model, val_loader, device)
+    class_results = evaluate_classification_probes(model, class_probes, val_loader, device)
+    existing_classifier_results = evaluate_existing_classifier_head(model, val_loader, device)
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -419,6 +444,19 @@ def main() -> None:
         output,
     )
     print(f"saved={output}")
+
+    if args.metrics_json is not None:
+        metrics = {
+            "mask_dice": mask_dice,
+            "class_accuracy": class_results["accuracy"],
+            "class_f1": class_results["f1"],
+            "existing_classifier_accuracy": existing_classifier_results["accuracy"],
+            "existing_classifier_f1": existing_classifier_results["f1"],
+        }
+        metrics_path = Path(args.metrics_json)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(json.dumps(metrics, indent=2))
+        print(f"saved metrics to {metrics_path}")
 
 
 if __name__ == "__main__":

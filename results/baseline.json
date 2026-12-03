@@ -1,0 +1,14 @@
+{
+  "method_name": "Cheap Baseline",
+  "checkpoint": "/private/tmp/claude-501/-Users-rishikumar-realiad-clean-industrial-defect-detection-stable/09170763-a2c9-4815-b3a5-9e3221f4f0cd/scratchpad/aug_runs/no_aug.pt",
+  "probe_checkpoint": "/private/tmp/claude-501/-Users-rishikumar-realiad-clean-industrial-defect-detection-stable/09170763-a2c9-4815-b3a5-9e3221f4f0cd/scratchpad/aug_runs/probes_mlp.pt",
+  "test_dice": 0.5729255529100192,
+  "test_accuracy": 0.9644444444444444,
+  "test_f1": 0.9628482972136223,
+  "test_precision": 0.9688473520249221,
+  "test_recall": 0.9569230769230769,
+  "test_tp": 311,
+  "test_fp": 10,
+  "test_fn": 14,
+  "test_tn": 340
+}

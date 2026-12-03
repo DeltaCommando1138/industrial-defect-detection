@@ -1,0 +1,8 @@
+{
+  "batch_size": 8,
+  "image_size": 256,
+  "device": "mps",
+  "full_model_ms_per_batch": 63.3306775,
+  "baseline_ms_per_batch": 9.467660819999999,
+  "speedup": 6.689157829378177
+}

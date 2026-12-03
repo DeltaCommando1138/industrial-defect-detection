@@ -1,0 +1,26 @@
+[
+  {
+    "num_hidden_layers": 0,
+    "best_threshold": 0.15,
+    "val_dice": 0.5336634175349692,
+    "test_dice": 0.49014349116453837
+  },
+  {
+    "num_hidden_layers": 1,
+    "best_threshold": 0.1,
+    "val_dice": 0.603997345121661,
+    "test_dice": 0.5576620466533228
+  },
+  {
+    "num_hidden_layers": 2,
+    "best_threshold": 0.05,
+    "val_dice": 0.6164327052571553,
+    "test_dice": 0.5684417136030039
+  },
+  {
+    "num_hidden_layers": 3,
+    "best_threshold": 0.25,
+    "val_dice": 0.6068226816040926,
+    "test_dice": 0.5620243484267265
+  }
+]

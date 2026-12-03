@@ -5,6 +5,7 @@ against the full model."""
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import torch
 from torch import nn
 
 from evaluate import classification_metrics, load_model
-from probe_encoder import LinearMaskProbe, extract_features
+from probe_encoder import MaskProbe, extract_features
 from realiad_dataset import make_dataloader
 from report import plot_confusion_matrix, plot_dice_vs_threshold
 from train import choose_device
@@ -59,6 +60,16 @@ def parse_probe_log(log_path: Path) -> dict:
     }
 
 
+def parse_probe_metrics_json(metrics_path: Path) -> dict:
+    """Load per-stage results from probe_encoder.py's --metrics-json output."""
+    data = json.loads(metrics_path.read_text())
+    return {
+        "mask_dice": data["mask_dice"],
+        "class_accuracy": data["class_accuracy"],
+        "existing_classifier_accuracy": data["existing_classifier_accuracy"],
+    }
+
+
 def plot_stage_bars(
     values: dict[str, float],
     output_path: Path,
@@ -95,12 +106,12 @@ def plot_stage_bars(
     plt.close(fig)
 
 
-def plot_speed_accuracy_tradeoff(output_path: Path) -> None:
-    # Measured directly via matched benchmarks (bench_probe.py / direct timing
-    # scripts in this project); not computed by probe_encoder.py itself.
+def plot_speed_accuracy_tradeoff(
+    output_path: Path, speed_results: dict, full_model_dice: float, baseline_dice: float
+) -> None:
     points = [
-        ("full model\n(real decoder)", 61.15, 0.6652, "#4c72b0"),
-        ("linear probe\n(layer2 only)", 9.27, 0.4901, "#dd8452"),
+        ("Full Model", speed_results["full_model_ms_per_batch"], full_model_dice, "#4c72b0"),
+        ("Cheap Baseline", speed_results["baseline_ms_per_batch"], baseline_dice, "#dd8452"),
     ]
 
     fig, ax = plt.subplots(figsize=(6, 5))
@@ -111,23 +122,23 @@ def plot_speed_accuracy_tradeoff(output_path: Path) -> None:
         )
     ax.set_xlabel("inference time (ms/batch, batch size 8)")
     ax.set_ylabel("test Dice")
-    ax.set_title("Accuracy vs. speed: full model vs. cheap linear-probe baseline")
-    ax.set_xlim(0, 70)
-    ax.set_ylim(0, 0.8)
+    ax.set_title("Accuracy vs. speed: Full Model vs. Cheap Baseline")
+    ax.set_xlim(0, max(p[1] for p in points) * 1.15)
+    ax.set_ylim(0, max(p[2] for p in points) * 1.2)
     ax.grid(alpha=0.3)
     fig.tight_layout()
     fig.savefig(output_path, dpi=150)
     plt.close(fig)
 
 
-def load_layer2_probe(probe_checkpoint_path: Path, device: torch.device) -> LinearMaskProbe:
+def load_layer2_probe(probe_checkpoint_path: Path, device: torch.device) -> MaskProbe:
     probe_checkpoint = torch.load(probe_checkpoint_path, map_location="cpu", weights_only=False)
     layer2_state = {
         key.removeprefix("layer2."): value
         for key, value in probe_checkpoint["probe_state_dict"].items()
         if key.startswith("layer2.")
     }
-    probe = LinearMaskProbe(512)
+    probe = MaskProbe(512)
     probe.load_state_dict(layer2_state)
     return probe.to(device).eval()
 
@@ -170,12 +181,37 @@ def compute_existing_classifier_confusion(model, loader, device) -> dict:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--log", required=True, help="probe_encoder.py stdout log")
+    parser.add_argument(
+        "--metrics-json",
+        default=None,
+        help="Preferred: probe_encoder.py's --metrics-json output (structured, no log-parsing).",
+    )
+    parser.add_argument(
+        "--log",
+        default=None,
+        help="Fallback: probe_encoder.py's stdout log, parsed with a regex. Used only if --metrics-json is not given.",
+    )
     parser.add_argument("--checkpoint", required=True, help="full model checkpoint (e.g. no_aug.pt)")
     parser.add_argument("--probe-checkpoint", required=True, help="probe_encoder.py output .pt")
     parser.add_argument("--category", nargs="+", default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--results-json",
+        default=None,
+        help="If set, write this run's computed baseline metrics to this path as JSON.",
+    )
+    parser.add_argument("--method-name", default="Baseline (layer2 probe + reused layer4 classifier)")
+    parser.add_argument(
+        "--speed-results-json",
+        default=None,
+        help="Path to a results JSON from benchmark_speed.py. If set, generates the speed-vs-accuracy plot.",
+    )
+    parser.add_argument(
+        "--full-model-results-json",
+        default=None,
+        help="Path to the full model's evaluate.py --results-json output (for its Dice value).",
+    )
     return parser.parse_args()
 
 
@@ -184,7 +220,12 @@ def main() -> None:
     output_dir = Path(args.output_dir) / "baseline"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    parsed = parse_probe_log(Path(args.log))
+    if args.metrics_json is not None:
+        parsed = parse_probe_metrics_json(Path(args.metrics_json))
+    elif args.log is not None:
+        parsed = parse_probe_log(Path(args.log))
+    else:
+        raise ValueError("Pass either --metrics-json (preferred) or --log (fallback).")
 
     plot_stage_bars(
         parsed["mask_dice"],
@@ -204,9 +245,6 @@ def main() -> None:
     )
     print(f"saved {output_dir / 'classification_accuracy_by_stage.png'}")
 
-    plot_speed_accuracy_tradeoff(output_dir / "speed_accuracy_tradeoff.png")
-    print(f"saved {output_dir / 'speed_accuracy_tradeoff.png'}")
-
     # --- final selected baseline: layer2 segmentation probe + reused layer4 classifier ---
     device = choose_device()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -218,12 +256,49 @@ def main() -> None:
     test_loader = make_dataloader("test", **loader_options)
 
     dice_by_threshold = compute_layer2_dice_by_threshold(model, layer2_probe, validation_loader, device)
-    plot_dice_vs_threshold(dice_by_threshold, output_dir / "layer2_dice_vs_threshold.png", "baseline (layer2)")
+    plot_dice_vs_threshold(dice_by_threshold, output_dir / "layer2_dice_vs_threshold.png", "Cheap Baseline")
     print(f"saved {output_dir / 'layer2_dice_vs_threshold.png'}")
 
     confusion = compute_existing_classifier_confusion(model, test_loader, device)
-    plot_confusion_matrix(confusion, output_dir / "existing_classifier_confusion_matrix.png", "baseline (layer4, reused weights)")
+    plot_confusion_matrix(confusion, output_dir / "existing_classifier_confusion_matrix.png", "Cheap Baseline")
     print(f"saved {output_dir / 'existing_classifier_confusion_matrix.png'}")
+
+    best_threshold = max(dice_by_threshold, key=dice_by_threshold.get)
+    test_dice_by_threshold = compute_layer2_dice_by_threshold(model, layer2_probe, test_loader, device)
+    baseline_test_dice = test_dice_by_threshold[best_threshold]
+
+    if args.speed_results_json is not None and args.full_model_results_json is not None:
+        speed_results = json.loads(Path(args.speed_results_json).read_text())
+        full_model_results = json.loads(Path(args.full_model_results_json).read_text())
+        plot_speed_accuracy_tradeoff(
+            output_dir / "speed_accuracy_tradeoff.png",
+            speed_results,
+            full_model_results["test_dice"],
+            baseline_test_dice,
+        )
+        print(f"saved {output_dir / 'speed_accuracy_tradeoff.png'}")
+    else:
+        print("skipped speed_accuracy_tradeoff.png (pass --speed-results-json and --full-model-results-json)")
+
+    if args.results_json is not None:
+        results = {
+            "method_name": args.method_name,
+            "checkpoint": str(args.checkpoint),
+            "probe_checkpoint": str(args.probe_checkpoint),
+            "test_dice": baseline_test_dice,
+            "test_accuracy": confusion["accuracy"],
+            "test_f1": confusion["f1"],
+            "test_precision": confusion["precision"],
+            "test_recall": confusion["recall"],
+            "test_tp": confusion["tp"],
+            "test_fp": confusion["fp"],
+            "test_fn": confusion["fn"],
+            "test_tn": confusion["tn"],
+        }
+        results_path = Path(args.results_json)
+        results_path.parent.mkdir(parents=True, exist_ok=True)
+        results_path.write_text(json.dumps(results, indent=2))
+        print(f"\nsaved results to {results_path}")
 
 
 if __name__ == "__main__":
