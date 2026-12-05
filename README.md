@@ -20,21 +20,21 @@ From the repository root, run:
 ```bash
 python3 src/train.py \
   --category phone_battery \
-  --epochs 10 \
-  --frozen-epochs 10 \
+  --epochs 20 \
+  --frozen-epochs 1 \
   --batch-size 8 \
-  --positive-dice-only \
-  --empty-top-k 64 \
-  --empty-top-k-weight 0.1 \
-  --select-by dice \
+  --learning-rate 0.0001 \
+  --select-by loss \
   --checkpoint checkpoints/phone_battery.pt
 ```
 
-`--positive-dice-only` prevents empty masks from dominating Dice loss.
-`--empty-top-k 64` focuses empty-mask BCE on the 64 strongest false defect
-predictions. With `--frozen-epochs 10`, the ten-epoch command trains the new
-classification and segmentation layers while leaving the pretrained encoder
-frozen.
+This is the exact configuration used to produce the reported checkpoint
+(`no_aug.pt`): no augmentation, no hard-negative mining
+(`--empty-top-k`/`--positive-dice-only` left at their defaults), and
+checkpoint selection by lowest validation loss rather than Dice. With
+`--frozen-epochs 1`, only the first epoch trains the new classification and
+segmentation layers with the encoder frozen; from epoch 2 onward, `layer3`
+and `layer4` are fine-tuned at a reduced learning rate.
 
 ## Evaluate image classification and segmentation
 
